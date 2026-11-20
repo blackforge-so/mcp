@@ -11,6 +11,7 @@ import {
   type FuturesSeriesResponse,
   type FuturesTopResponse,
   type LatestResponse,
+  type MultiSeriesResponse,
   type SeriesResponse,
   type UsageResponse,
 } from "./types.js";
@@ -127,6 +128,18 @@ export class BlackForgeClient {
     return this.request<SeriesResponse>("/v1/series", { ...args });
   }
 
+  /** Several metrics of one pair in one call: the API's `metrics=a,b,c` form. */
+  seriesMulti(args: {
+    exchange: string;
+    symbol: string;
+    metrics: string[];
+    from: string;
+    to: string;
+    interval: string;
+  }): Promise<Result<MultiSeriesResponse>> {
+    return this.request<MultiSeriesResponse>("/v1/series", { ...args, metrics: args.metrics.join(",") });
+  }
+
   usage(): Promise<Result<UsageResponse>> {
     return this.request<UsageResponse>("/v1/usage", {});
   }
@@ -154,6 +167,21 @@ export class BlackForgeClient {
     interval: string;
   }): Promise<Result<FuturesSeriesResponse>> {
     return this.request<FuturesSeriesResponse>("/v1/futures/series", { ...args });
+  }
+
+  /** Several futures columns of one contract in one call (`metrics=a,b,c`). */
+  futuresSeriesMulti(args: {
+    exchange: string;
+    symbol: string;
+    metrics: string[];
+    from: string;
+    to: string;
+    interval: string;
+  }): Promise<Result<MultiSeriesResponse>> {
+    return this.request<MultiSeriesResponse>("/v1/futures/series", {
+      ...args,
+      metrics: args.metrics.join(","),
+    });
   }
 
   futuresTop(args: {

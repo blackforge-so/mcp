@@ -17,6 +17,7 @@ import type {
   FuturesLiquidationsResponse,
   FuturesTopResponse,
   LatestResponse,
+  MultiSeriesResponse,
   QualityAssessment,
   QualityBit,
   SeriesResponse,
@@ -225,6 +226,34 @@ export function shapeSeries(
     ...data,
     // Points as they came, minus the two per-point quality integers: those are
     // aggregated into qualitySummary instead of repeated 50,000 times.
+    points: data.points.map(({ quality: _q, qualityAll: _qa, ...rest }) => rest),
+    pointCount: data.points.length,
+    ...(summary ? { qualitySummary: summary } : {}),
+    columnsOmitted: meta.columnsOmitted ?? [],
+  };
+}
+
+/**
+ * The several-metric series (`metrics` instead of `metric`), spot and futures.
+ * Same additive rule and the same quality handling as shapeSeries: per-point
+ * quality is folded into qualitySummary, never repeated on every bucket. The
+ * API's `metrics` (the keys served) wins over the requested list in `ctx`.
+ */
+export function shapeMultiSeries(
+  data: MultiSeriesResponse,
+  meta: BlackForgeMeta,
+  ctx: { exchange: string; symbol: string; metrics: string[]; interval: string },
+  summary?: QualitySummary,
+): unknown {
+  const base = {
+    exchange: ctx.exchange,
+    symbol: ctx.symbol,
+    metrics: ctx.metrics,
+    interval: ctx.interval,
+  };
+  return {
+    ...base,
+    ...data,
     points: data.points.map(({ quality: _q, qualityAll: _qa, ...rest }) => rest),
     pointCount: data.points.length,
     ...(summary ? { qualitySummary: summary } : {}),

@@ -44,8 +44,27 @@ tool works **without a key**, so you can verify the install before pasting one.
 | `blackforge_catalog` | Every venue and every column definition, with `metricCount` the live column count. Keyless. **Call this first** to learn valid `exchange` and `metric` identifiers. |
 | `blackforge_symbols` | The trading pairs a venue lists, e.g. `["BTCUSDT", …]`. |
 | `blackforge_latest` | The latest completed bucket for one `(exchange, symbol)` at the plan's interval (1 minute on Ultra and PAYG, 5 minutes otherwise): a `values` object of column → number, with epoch-ms `ts`. Pass `columns` to narrow it. |
-| `blackforge_series` | A time series for one column over a range: ascending `{ ts, value }` points at `1m` (Ultra and PAYG), `5m`, `1h`, or `1d`. Capped at 50,000 points, newest kept, `truncated: true` when cut. One-minute rows start at the switch to one-minute rows (`availableFrom` in the catalog); `5m` covers all history. |
+| `blackforge_series` | A time series for one column over a range: ascending `{ ts, value }` points at `1m` (Ultra and PAYG), `5m`, `1h`, or `1d`. Capped at 50,000 points, newest kept, `truncated: true` when cut. One-minute rows start at the switch to one-minute rows (`availableFrom` in the catalog); `5m` covers all history. Pass `metrics` (up to 50 keys) instead of `metric` for several columns of the pair in one call (see below). |
 | `blackforge_usage` | The key's recent request counts and remaining monthly row quota. |
+
+### Several metrics in one series call
+
+`blackforge_series` and `blackforge_futures_series` take either `metric` (one key, unchanged) or
+`metrics` (an array of up to 50 keys), never both. With `metrics`, the result has one point per
+bucket:
+
+```json
+{ "metrics": ["price", "buyTradeVol", "sellTradeVol"], "exchange": "binance", "symbol": "BTCUSDT", "interval": "1d",
+  "points": [ { "ts": 1795046400000, "values": { "price": 91234.5, "buyTradeVol": 1234.5, "sellTradeVol": 1100.2 } } ],
+  "pointCount": 1, "columnsOmitted": [] }
+```
+
+Each value is exactly what that metric returns on its own, and the rows charged are the same as
+one call per metric; what one call saves is the round trips and the rate-limit admissions. A
+metric with no point in a bucket is `null` there. The 50,000-point cap counts buckets times
+metrics, so `truncated: true` comes sooner on a long range. A key your plan does not include is
+dropped from `metrics` and listed in `columnsOmitted`; an unknown key fails the whole call with
+the API's 400. The chart widget draws the first metric served.
 
 Plan entitlements (which venues, columns, and intervals a key may read) are enforced by the
 API. When a column is dropped because your plan does not include it, the tool result reports
@@ -67,7 +86,7 @@ own quality-flag table and when the history starts.
 |------|---------|------|
 | `blackforge_futures_symbols` | The contracts a futures venue lists, spelled the way the venue spells them (`BTCUSDT`, `BTC-USDT-SWAP`, `BTC_USDT`, `XBTUSDTM`). | Every plan |
 | `blackforge_futures_latest` | The latest complete bucket for one contract at the plan's interval: a `values` object (numbers, plus `baseAsset`, `quoteAsset` and `contractType` as text), `ts`, `interval`, and the row's `quality` when present. | Every plan |
-| `blackforge_futures_series` | One futures column over a range at `1m`, `5m`, `1h` or `1d`, with the same chart widget as `blackforge_series` and a `qualitySummary` when a bucket is flagged. | Every plan |
+| `blackforge_futures_series` | One futures column over a range at `1m`, `5m`, `1h` or `1d`, with the same chart widget as `blackforge_series` and a `qualitySummary` when a bucket is flagged. `metrics` reads several columns of the contract in one call. | Every plan |
 | `blackforge_futures_top` | Contracts ranked by one column on the latest bucket, on one venue or across all of them; `baseAsset: "BTC"` puts one coin's funding or open interest on every venue side by side. | Every plan |
 | `blackforge_futures_liquidations` | Liquidation events, newest first (`side` is the position liquidated), the last hour by default, with a `feedNote` when a venue in the result throttles its feed. | Max, Ultra, PAYG |
 

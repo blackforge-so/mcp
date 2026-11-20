@@ -11,12 +11,14 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { BlackForgeClient, type Result } from "./client.js";
 import { registerFuturesTools } from "./futures-tools.js";
+import { firstMetricSeries, seriesSelection, type SeriesSelection } from "./multi-series.js";
 import { registerRealtimeTools } from "./realtime-tools.js";
 import {
   anyFlagged,
   bitsFromCatalog,
   shapeCatalog,
   shapeLatest,
+  shapeMultiSeries,
   shapeSeries,
   summarizeQuality,
 } from "./shape.js";
@@ -244,7 +246,14 @@ server.registerTool(
       "plan, `points` comes back empty and the column is listed in `columnsOmitted`, which is why it is empty. " +
       "WHEN ANY BUCKET IS FLAGGED, a `qualitySummary` object reports how many of the buckets carry a " +
       "quality flag and which flags they are (`{ flaggedBuckets, of, flags }`); per-bucket quality is " +
-      "deliberately not repeated on every point. No `qualitySummary` means no bucket in the range was flagged.",
+      "deliberately not repeated on every point. No `qualitySummary` means no bucket in the range was flagged. " +
+      "SEVERAL METRICS of the same pair: `metrics` (an array of up to 50 column keys) in place of `metric`, " +
+      "exactly one of the two. The result then carries `metrics` (the keys served, in the order given) and " +
+      "`points` as an ascending array of { ts, values } with one point per bucket and `values` mapping each " +
+      "served key to its number, or null where that metric has no point in the bucket. Each value is exactly " +
+      "what that metric returns on its own and the rows charged are the same as one call per metric; the " +
+      "50,000-point cap counts buckets times metrics. A key above the plan is dropped from `metrics` and " +
+      "listed in `columnsOmitted`; an unknown key is an HTTP 400 for the whole call.",
     // MCP Apps: hosts that support the extension render the result as an
     // interactive chart. Hosts that do not ignore this key entirely — it is
     // metadata on the tool definition, not part of the input or output
@@ -256,7 +265,19 @@ server.registerTool(
     inputSchema: {
       exchange: z.string().describe("Venue identifier, e.g. binance."),
       symbol: z.string().describe("Trading pair, e.g. BTCUSDT."),
-      metric: z.string().describe("Column key from blackforge_catalog, e.g. spreadMean."),
+      metric: z
+        .string()
+        .optional()
+        .describe("Column key from blackforge_catalog, e.g. spreadMean. Exactly one of `metric` and `metrics`."),
+      metrics: z
+        .array(z.string())
+        .min(1)
+        .max(50)
+        .optional()
+        .describe(
+          "Several column keys of the same pair in one call, e.g. [\"price\", \"buyTradeVol\", \"sellTradeVol\"]. " +
+            "Exactly one of `metric` and `metrics`.",
+        ),
       from: z.string().describe("Start datetime, ISO-8601, e.g. 2026-07-01T00:00:00Z."),
       to: z.string().describe("End datetime, ISO-8601, e.g. 2026-07-02T00:00:00Z."),
       interval: z
@@ -264,8 +285,44 @@ server.registerTool(
         .describe("Bucket size: 1m (Ultra and PAYG), 5m, 1h, or 1d."),
     },
   },
-  ({ exchange, symbol, metric, from, to, interval }) =>
-    respond(
+  ({ exchange, symbol, metric: metricArg, metrics: metricsArg, from, to, interval }) => {
+    let selection: SeriesSelection;
+    try {
+      selection = seriesSelection({ metric: metricArg, metrics: metricsArg });
+    } catch (err) {
+      // Same tool-error text as any other failure, before any request.
+      return respond(() => Promise.reject(err), () => undefined);
+    }
+    if (selection.mode === "multi") {
+      const metrics = selection.metrics;
+      return respond(
+        () => client.seriesMulti({ exchange, symbol, metrics, from, to, interval }),
+        async (data, meta) => {
+          const bits = anyFlagged(data.points) ? await qualityBits() : [];
+          const summary = summarizeQuality(data.points, bits);
+          return shapeMultiSeries(data, meta, { exchange, symbol, metrics, interval }, summary);
+        },
+        // The widget charts one metric: the first one served (multi-series.ts).
+        async (data, meta) => {
+          const catalog = await cachedCatalog();
+          const chart = firstMetricSeries(data, metrics);
+          return {
+            [CHART_META_KEY]: buildChartPayload({
+              exchange,
+              symbol,
+              metric: chart.metric,
+              interval,
+              points: chart.points,
+              meta: findMetric(catalog, chart.metric),
+              bits: catalog ? bitsFromCatalog(catalog) : [],
+              columnsOmitted: meta.columnsOmitted ?? [],
+            }),
+          };
+        },
+      );
+    }
+    const metric = selection.metric;
+    return respond(
       () => client.series({ exchange, symbol, metric, from, to, interval }),
       async (data, meta) => {
         // Only pay for the decode table when something is actually flagged.
@@ -296,7 +353,8 @@ server.registerTool(
           }),
         };
       },
-    ),
+    );
+  },
 );
 
 // ── blackforge_usage ─────────────────────────────────────────────────────────

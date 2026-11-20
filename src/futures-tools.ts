@@ -9,12 +9,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { BlackForgeClient, Result } from "./client.js";
+import { firstMetricSeries, seriesSelection, type SeriesSelection } from "./multi-series.js";
 import {
   anyFlagged,
   futuresBitsFromCatalog,
   shapeFuturesLatest,
   shapeFuturesLiquidations,
   shapeFuturesTop,
+  shapeMultiSeries,
   shapeSeries,
   summarizeQuality,
 } from "./shape.js";
@@ -135,7 +137,13 @@ export function registerFuturesTools(
         "the bucket's last minute (`rollup` on each catalog entry). At most 50,000 points, newest kept, with " +
         "`truncated: true` when cut. A column above the plan comes back with empty `points` and is listed in " +
         "`columnsOmitted`. When any bucket is flagged, `qualitySummary` (`{ flaggedBuckets, of, flags }`) " +
-        "names the futures quality flags; no `qualitySummary` means no bucket in the range was flagged.",
+        "names the futures quality flags; no `qualitySummary` means no bucket in the range was flagged. " +
+        "Several columns of the same contract: `metrics` (an array of up to 50 keys) in place of `metric`, " +
+        "exactly one of the two. The result then carries `metrics` (the keys served) and `points` as an " +
+        "ascending array of { ts, values }, one point per bucket, with null where a column has no point in the " +
+        "bucket. Each value is what that column returns on its own and the rows charged are the same as one " +
+        "call per column; the 50,000-point cap counts buckets times columns. A column above the plan is " +
+        "dropped from `metrics` and listed in `columnsOmitted`.",
       // MCP Apps: the same chart widget as blackforge_series. Hosts without the
       // extension ignore this key; the tool contract does not depend on it.
       _meta: {
@@ -147,14 +155,64 @@ export function registerFuturesTools(
         symbol: z.string().describe("Contract from blackforge_futures_symbols, e.g. BTCUSDT."),
         metric: z
           .string()
-          .describe("Numeric futures column key from blackforge_catalog `futures.metrics`, e.g. fundingRate, openInterestValue."),
+          .optional()
+          .describe(
+            "Numeric futures column key from blackforge_catalog `futures.metrics`, e.g. fundingRate, openInterestValue. " +
+              "Exactly one of `metric` and `metrics`.",
+          ),
+        metrics: z
+          .array(z.string())
+          .min(1)
+          .max(50)
+          .optional()
+          .describe(
+            "Several numeric futures column keys of the same contract in one call, e.g. [\"markPrice\", \"fundingRate\", " +
+              "\"openInterestValue\"]. Exactly one of `metric` and `metrics`.",
+          ),
         from: z.string().describe("Start datetime, ISO-8601, e.g. 2026-11-08T00:00:00Z."),
         to: z.string().describe("End datetime, ISO-8601, e.g. 2026-11-09T00:00:00Z."),
         interval: z.enum(["1m", "5m", "1h", "1d"]).describe("Bucket size: 1m (Ultra and PAYG), 5m (Max), 1h, or 1d."),
       },
     },
-    ({ exchange, symbol, metric, from, to, interval }) =>
-      respond(
+    ({ exchange, symbol, metric: metricArg, metrics: metricsArg, from, to, interval }) => {
+      let selection: SeriesSelection;
+      try {
+        selection = seriesSelection({ metric: metricArg, metrics: metricsArg });
+      } catch (err) {
+        return respond(() => Promise.reject(err), () => undefined);
+      }
+      if (selection.mode === "multi") {
+        const metrics = selection.metrics;
+        return respond(
+          () => client.futuresSeriesMulti({ exchange, symbol, metrics, from, to, interval }),
+          async (data, meta) => {
+            const bits = anyFlagged(data.points)
+              ? await catalog().then((c) => (c ? futuresBitsFromCatalog(c) : []))
+              : [];
+            const summary = summarizeQuality(data.points, bits);
+            return shapeMultiSeries(data, meta, { exchange, symbol, metrics, interval }, summary);
+          },
+          // The widget charts the first column served (multi-series.ts).
+          async (data, meta) => {
+            const c = await catalog();
+            const chart = firstMetricSeries(data, metrics);
+            return {
+              [CHART_META_KEY]: buildChartPayload({
+                exchange,
+                symbol,
+                metric: chart.metric,
+                interval,
+                points: chart.points,
+                meta: findFuturesMetric(c, chart.metric),
+                bits: c ? futuresBitsFromCatalog(c) : [],
+                columnsOmitted: meta.columnsOmitted ?? [],
+              }),
+            };
+          },
+        );
+      }
+      const metric = selection.metric;
+      return respond(
         () => client.futuresSeries({ exchange, symbol, metric, from, to, interval }),
         async (data, meta) => {
           const bits = anyFlagged(data.points)
@@ -180,7 +238,8 @@ export function registerFuturesTools(
             }),
           };
         },
-      ),
+      );
+    },
   );
 
   // ── blackforge_futures_top ──

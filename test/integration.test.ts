@@ -447,11 +447,14 @@ describe("widget (stub API)", () => {
       const meta = series?._meta as { ui?: { resourceUri?: string } } | undefined;
 
       expect(meta?.ui?.resourceUri).toBe("ui://blackforge/series-chart.html");
+      // `metrics` (several keys in one call) is the one input added since; the
+      // widget itself added none.
       expect(Object.keys(series?.inputSchema.properties ?? {}).sort()).toEqual([
         "exchange",
         "from",
         "interval",
         "metric",
+        "metrics",
         "symbol",
         "to",
       ]);
@@ -701,5 +704,247 @@ describe("futures tools (stub API)", () => {
         expect(textOf(res)).toContain("blackforge.so/pricing");
       },
     );
+  });
+});
+
+// ── several metrics in one series call (stub API) ────────────────────────────
+// `metrics` sends the API's `metrics=a,b,c` form: one request, one point per
+// bucket, the single form untouched.
+
+const MULTI_STUB_CATALOG = {
+  venues: [],
+  metrics: [
+    {
+      key: "qualityFlags",
+      label: "Quality flags",
+      family: "quality",
+      unit: "bitmask",
+      quoteRelative: false,
+      nullable: false,
+      description: "",
+      howToRead: "",
+      minPlan: "free",
+      bits: [{ bit: 0, name: "BOOK_DESYNCED" }],
+    },
+    {
+      key: "price",
+      label: "Price",
+      family: "price",
+      unit: "price",
+      quoteRelative: false,
+      nullable: true,
+      description: "",
+      howToRead: "",
+      minPlan: "free",
+    },
+  ],
+  futures: FUTURES_STUB_CATALOG.futures,
+};
+
+async function withMultiStub(
+  routes: Record<string, { status?: number; body: unknown; headers?: Record<string, string> }>,
+  fn: (client: Client, seen: string[]) => Promise<void>,
+): Promise<void> {
+  const seen: string[] = [];
+  const server: Server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    seen.push(url.pathname + url.search);
+    const route = Object.entries(routes).find(([suffix]) => url.pathname.endsWith(suffix));
+    const { status, body, headers } = route ? route[1] : { status: 200, body: MULTI_STUB_CATALOG, headers: {} };
+    res.writeHead(status ?? 200, { "content-type": "application/json", ...(headers ?? {}) });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [distEntry],
+    env: {
+      PATH: process.env.PATH ?? "",
+      BLACKFORGE_BASE_URL: `http://127.0.0.1:${port}/api`,
+      BLACKFORGE_API_KEY: MAX_KEY,
+    },
+  });
+  const client = new Client({ name: "blackforge-test", version: "0.0.0" });
+  await client.connect(transport);
+  try {
+    await fn(client, seen);
+  } finally {
+    await client.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+const MULTI_BODY = {
+  metrics: ["price", "buyTradeVol", "sellTradeVol"],
+  exchange: "binance",
+  symbol: "BTCUSDT",
+  interval: "1d",
+  points: [
+    { ts: 1, values: { price: 91234.5, buyTradeVol: 1234.5, sellTradeVol: 1100.2 }, quality: 0, qualityAll: 0 },
+    { ts: 2, values: { price: 91800, buyTradeVol: null, sellTradeVol: 990 }, quality: 1, qualityAll: 0 },
+  ],
+};
+
+const MULTI_ARGS = {
+  exchange: "binance",
+  symbol: "BTCUSDT",
+  metrics: ["price", "buyTradeVol", "sellTradeVol"],
+  from: "2026-11-01T00:00:00Z",
+  to: "2026-11-20T00:00:00Z",
+  interval: "1d",
+};
+
+type RawResult = {
+  content: Array<{ type: string; text?: string }>;
+  isError?: boolean;
+  _meta?: Record<string, unknown>;
+};
+
+describe("series with `metrics` (stub API)", () => {
+  it("one request with metrics=, one point per bucket, quality summarised, chart on the first metric", async () => {
+    await withMultiStub({ "/v1/series": { body: MULTI_BODY } }, async (client, seen) => {
+      const res = (await client.callTool({ name: "blackforge_series", arguments: MULTI_ARGS })) as RawResult;
+      expect(res.isError).toBeFalsy();
+      const calls = seen.filter((u) => u.startsWith("/api/v1/series?"));
+      expect(calls).toHaveLength(1);
+      const q = new URL(calls[0], "http://x").searchParams;
+      expect(q.get("metrics")).toBe("price,buyTradeVol,sellTradeVol");
+      expect(q.has("metric")).toBe(false);
+
+      const parsed = JSON.parse(textOf(res));
+      expect(parsed).toEqual({
+        metrics: ["price", "buyTradeVol", "sellTradeVol"],
+        exchange: "binance",
+        symbol: "BTCUSDT",
+        interval: "1d",
+        points: [
+          { ts: 1, values: { price: 91234.5, buyTradeVol: 1234.5, sellTradeVol: 1100.2 } },
+          { ts: 2, values: { price: 91800, buyTradeVol: null, sellTradeVol: 990 } },
+        ],
+        pointCount: 2,
+        qualitySummary: { flaggedBuckets: 1, of: 2, flags: { BOOK_DESYNCED: 1 } },
+        columnsOmitted: [],
+      });
+
+      const chart = res._meta?.["so.blackforge/chart"] as Record<string, unknown>;
+      expect(chart).toMatchObject({ v: 1, metric: "price", label: "Price", unit: "price" });
+      expect(chart.points).toEqual([
+        { t: 1, v: 91234.5, q: 0, qa: 0 },
+        { t: 2, v: 91800, q: 1, qa: 0 },
+      ]);
+    });
+  });
+
+  it("a key above the plan is dropped and reported in columnsOmitted", async () => {
+    const body = { ...MULTI_BODY, metrics: ["price"], points: [{ ts: 1, values: { price: 1 }, quality: 0, qualityAll: 0 }] };
+    await withMultiStub(
+      { "/v1/series": { body, headers: { "x-blackforge-columns-omitted": "buyTradeVol,sellTradeVol" } } },
+      async (client) => {
+        const parsed = await call(client, "blackforge_series", MULTI_ARGS);
+        expect(parsed.metrics).toEqual(["price"]);
+        expect(parsed.columnsOmitted).toEqual(["buyTradeVol", "sellTradeVol"]);
+      },
+    );
+  });
+
+  it("`metric` and `metrics` together, or neither, is a tool error with no request", async () => {
+    await withMultiStub({ "/v1/series": { body: MULTI_BODY } }, async (client, seen) => {
+      const both = (await client.callTool({
+        name: "blackforge_series",
+        arguments: { ...MULTI_ARGS, metric: "price" },
+      })) as RawResult;
+      expect(both.isError).toBe(true);
+      expect(textOf(both)).toContain("not both");
+
+      const { metrics: _m, ...noMetric } = MULTI_ARGS;
+      const neither = (await client.callTool({ name: "blackforge_series", arguments: noMetric })) as RawResult;
+      expect(neither.isError).toBe(true);
+      expect(textOf(neither)).toContain("is required");
+      expect(seen.filter((u) => u.includes("/v1/series"))).toEqual([]);
+    });
+  });
+
+  it("an unknown key comes back as the API's 400, verbatim", async () => {
+    await withMultiStub(
+      { "/v1/series": { status: 400, body: { message: "Unknown metric(s): nope" } } },
+      async (client) => {
+        const res = (await client.callTool({
+          name: "blackforge_series",
+          arguments: { ...MULTI_ARGS, metrics: ["price", "nope"] },
+        })) as RawResult;
+        expect(res.isError).toBe(true);
+        expect(textOf(res)).toBe("BlackForge API error (HTTP 400): Unknown metric(s): nope");
+      },
+    );
+  });
+
+  it("`metric` alone still sends metric= and returns the single-metric shape", async () => {
+    const body = {
+      metric: "price",
+      exchange: "binance",
+      symbol: "BTCUSDT",
+      points: [{ ts: 1, value: 1, quality: 0, qualityAll: 0 }],
+    };
+    await withMultiStub({ "/v1/series": { body } }, async (client, seen) => {
+      const { metrics: _m, ...single } = MULTI_ARGS;
+      const parsed = await call(client, "blackforge_series", { ...single, metric: "price" });
+      expect(parsed.points).toEqual([{ ts: 1, value: 1 }]);
+      expect(parsed.metric).toBe("price");
+      const q = new URL(seen.find((u) => u.startsWith("/api/v1/series?")) as string, "http://x").searchParams;
+      expect(q.get("metric")).toBe("price");
+      expect(q.has("metrics")).toBe(false);
+    });
+  });
+
+  it("futures_series with `metrics`: /v1/futures/series?metrics=, futures flags, futures chart meta", async () => {
+    const body = {
+      metrics: ["fundingRate", "markPrice"],
+      exchange: "bybit",
+      symbol: "BTCUSDT",
+      interval: "1h",
+      points: [
+        { ts: 1, values: { fundingRate: 0.0001, markPrice: 110000.5 }, quality: 0, qualityAll: 0 },
+        { ts: 2, values: { fundingRate: null, markPrice: 110010 }, quality: 1, qualityAll: 1 },
+      ],
+    };
+    await withMultiStub({ "/v1/futures/series": { body } }, async (client, seen) => {
+      const res = (await client.callTool({
+        name: "blackforge_futures_series",
+        arguments: {
+          exchange: "bybit",
+          symbol: "BTCUSDT",
+          metrics: ["fundingRate", "markPrice"],
+          from: "2026-11-08T00:00:00Z",
+          to: "2026-11-09T00:00:00Z",
+          interval: "1h",
+        },
+      })) as RawResult;
+      expect(res.isError).toBeFalsy();
+      const call0 = seen.find((u) => u.startsWith("/api/v1/futures/series?")) as string;
+      expect(new URL(call0, "http://x").searchParams.get("metrics")).toBe("fundingRate,markPrice");
+      const parsed = JSON.parse(textOf(res));
+      expect(parsed.qualitySummary).toEqual({ flaggedBuckets: 1, of: 2, flags: { QUOTE_MISSING: 1 } });
+      expect(parsed.points).toEqual([
+        { ts: 1, values: { fundingRate: 0.0001, markPrice: 110000.5 } },
+        { ts: 2, values: { fundingRate: null, markPrice: 110010 } },
+      ]);
+      const chart = res._meta?.["so.blackforge/chart"] as Record<string, unknown>;
+      expect(chart).toMatchObject({ v: 1, metric: "fundingRate", label: "Funding rate", unit: "fraction" });
+    });
+  });
+
+  it("both series tools advertise `metrics` as an optional array of at most 50 keys", async () => {
+    await withMultiStub({}, async (client) => {
+      const { tools } = await client.listTools();
+      for (const name of ["blackforge_series", "blackforge_futures_series"]) {
+        const tool = tools.find((t) => t.name === name);
+        const props = tool?.inputSchema.properties as Record<string, { type?: string; maxItems?: number }>;
+        expect(props.metrics).toMatchObject({ type: "array", maxItems: 50 });
+        expect(props.metric).toMatchObject({ type: "string" });
+        expect(tool?.inputSchema.required ?? []).not.toContain("metric");
+        expect(tool?.description ?? "").not.toContain("\u2014");
+      }
+    });
   });
 });

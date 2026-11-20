@@ -106,6 +106,30 @@ export interface SeriesResponse {
   truncated?: boolean;
 }
 
+/** One bucket of a several-metric series (`metrics=a,b,c`). */
+export interface MultiSeriesPoint {
+  ts: number;
+  /** Every served metric's value in this bucket; null where a metric has no point here. */
+  values: Record<string, number | null>;
+  /** The row-quality masks, a property of the row rather than of a column. */
+  quality?: number;
+  qualityAll?: number;
+}
+
+/**
+ * `/v1/series?metrics=a,b,c` (and `/v1/futures/series`): several metrics of one
+ * pair in one call, one point per bucket, oldest first. `metrics` is the list
+ * served: a key above the plan is dropped from it and named in Columns-Omitted.
+ */
+export interface MultiSeriesResponse {
+  metrics: string[];
+  exchange: string;
+  symbol: string;
+  interval?: string;
+  points: MultiSeriesPoint[];
+  truncated?: boolean;
+}
+
 export interface UsageDay {
   date: string;
   count: number;
