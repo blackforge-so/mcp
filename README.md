@@ -1,5 +1,7 @@
 # @blackforge-so/mcp
 
+[![blackforge-so/mcp MCP server](https://glama.ai/mcp/servers/blackforge-so/mcp/badges/score.svg)](https://glama.ai/mcp/servers/blackforge-so/mcp)
+
 A [Model Context Protocol](https://modelcontextprotocol.io) stdio server that puts
 BlackForge market data in your agent's hands: **real time crypto market data from the major
 exchanges** (binance, bitget, bybit, coinbase, gate, kraken, kucoin, mexc, okx), 150+ metrics for
